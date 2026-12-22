@@ -1,6 +1,6 @@
 extends Node2D
 ## Camada visual do clima: partículas (CPUParticles2D, compatíveis com web/gl_compatibility) que espalham os
-## sprites desenhados à mão em assets/src/80_clima.pxl, presas à tela/câmera; tom do mundo por CanvasModulate;
+## sprites desenhados à mão em assets/src/80_clima.pxl e 94_revanche.pxl, presas à tela/câmera; tom do mundo por CanvasModulate;
 ## ícone do clima no canto do HUD. Nada é desenhado por código. Trocas de clima fazem transição suave.
 
 const FADE := 3.0          # segundos da transição entre climas
@@ -16,6 +16,9 @@ var target := ""
 var icon: TextureRect
 var icon_panel: NinePatchRect
 var icon_lab: Label
+var name_panel: NinePatchRect   # nome do clima: só por alguns segundos, quando ele muda
+var name_t := 0.0
+const NAME_SECS := 3.0
 var shown_icon := ""
 
 func _ready() -> void:
@@ -31,6 +34,7 @@ func _ready() -> void:
 	_build_heat()
 	_build_sun()
 	_build_fog()
+	_build_wind()
 	Catedral.build_aurora(self)   # Região 5: fitas da aurora no céu invertido
 	for k in groups:
 		weight[k] = 0.0
@@ -40,19 +44,20 @@ func _ready() -> void:
 	hud_layer = CanvasLayer.new()
 	hud_layer.layer = 9
 	add_child(hud_layer)
-	icon_panel = UIKit.panel(Vector2(396, 44), Vector2(80, 20))
+	icon_panel = UIKit.thin(Vector2(456, 24), Vector2(20, 20))
 	icon_panel.visible = false
 	hud_layer.add_child(icon_panel)
 	icon = TextureRect.new()
 	icon.size = Vector2(16, 16)
-	icon.position = Vector2(3, 2)
+	icon.position = Vector2(2, 2)
 	icon.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	icon_panel.add_child(icon)
-	icon_lab = Fonts.label("", 7, Color(0.85, 0.92, 1.0))
-	icon_lab.position = Vector2(21, 6)
-	icon_lab.size = Vector2(56, 10)
-	icon_lab.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	icon_panel.add_child(icon_lab)
+	name_panel = UIKit.thin(Vector2(420, 46), Vector2(56, 16))
+	name_panel.visible = false
+	hud_layer.add_child(name_panel)
+	icon_lab = Fonts.label("", 8, Color(0.85, 0.92, 1.0))
+	icon_lab.position = Vector2(5, 4)
+	name_panel.add_child(icon_lab)
 
 # =============================================================== CONSTRUÇÃO DAS PARTÍCULAS
 func _ramp(peak := 1.0) -> Gradient:
@@ -196,6 +201,36 @@ func _build_fog() -> void:
 	puffs.scale_amount_max = 3.0
 	puffs.color_ramp = _ramp()
 
+## Ventania: rajadas longas, folhas soltas e poeira rente ao chão, tudo na horizontal, da esquerda para a direita.
+func _build_wind() -> void:
+	var g := _group("ventania")
+	var dust := _emitter(g, Art.sprite_tex("clima_vento_poeira"), 3, 26, 2.2)
+	dust.position = Vector2(SW * 0.3, SH * 0.5 + 20.0)
+	dust.emission_rect_extents = Vector2(SW * 0.5, SH * 0.5 - 10.0)
+	dust.direction = Vector2(1, 0)
+	dust.spread = 3.0
+	dust.initial_velocity_min = 110.0
+	dust.initial_velocity_max = 170.0
+	dust.color_ramp = _ramp(0.8)
+	var gusts := _emitter(g, Art.sprite_tex("clima_vento_rajada"), 3, 8, 1.6)
+	gusts.position = Vector2(SW * 0.2, SH * 0.5)
+	gusts.emission_rect_extents = Vector2(SW * 0.45, SH * 0.5 - 10.0)
+	gusts.direction = Vector2(1, 0)
+	gusts.spread = 0.0
+	gusts.initial_velocity_min = 190.0
+	gusts.initial_velocity_max = 260.0
+	gusts.color_ramp = _ramp(0.85)
+	var leaves := _emitter(g, Art.sprite_tex("clima_vento_folhas"), 8, 20, 3.0)
+	leaves.position = Vector2(-20.0, SH * 0.5 - 10.0)
+	leaves.emission_rect_extents = Vector2(14.0, SH * 0.5)
+	leaves.direction = Vector2(1, 0.06)
+	leaves.spread = 6.0
+	leaves.initial_velocity_min = 150.0
+	leaves.initial_velocity_max = 230.0
+	# sobem e descem no caminho, como folha solta
+	leaves.tangential_accel_min = -22.0
+	leaves.tangential_accel_max = 22.0
+
 func _set_emitting(g: Node, on: bool) -> void:
 	for p in g.get_children():
 		if p is CPUParticles2D and p.emitting != on:
@@ -224,9 +259,10 @@ func apply(id: String, instant: bool) -> void:
 	_update_icon_visibility()
 
 func _tone(id: String) -> Color:
+	var base := Luz.tom(Luz.mapa) if Game.in_game else Color.WHITE
 	if id == "":
-		return Color.WHITE
-	return Color(str(Weather.climates().get(id, {}).get("tom", "#ffffff")))
+		return base
+	return base * Color(str(Weather.climates().get(id, {}).get("tom", "#ffffff")))
 
 func _process(delta: float) -> void:
 	var step := delta / FADE
@@ -244,15 +280,21 @@ func _process(delta: float) -> void:
 			_set_emitting(g, false)
 	var want_tone := _tone(Weather.now())
 	tint.color = tint.color.lerp(want_tone, clamp(step * 2.0, 0.0, 1.0))
+	name_t = maxf(0.0, name_t - delta)
 	_update_icon_visibility()
 
 func _update_icon(id: String) -> void:
+	var changed := id != shown_icon
 	shown_icon = id
 	if id == "":
 		return
 	var c: Dictionary = Weather.climates().get(id, {})
 	icon.texture = Art.region(str(c.get("folha", "clima_icones")), int(c.get("icone", 0)) * 16, 0, 16, 16)
 	icon_lab.text = Weather.short_name(id)
+	name_panel.size.x = icon_lab.text.length() * 8.0 + 10.0
+	name_panel.position.x = 476.0 - name_panel.size.x
+	if changed:
+		name_t = NAME_SECS
 
 func _update_icon_visibility() -> void:
 	var vis := shown_icon != "" and Game.in_game
@@ -261,3 +303,5 @@ func _update_icon_visibility() -> void:
 		var hud: Node = w.ui.hud
 		vis = not hud.hud_hidden and w.visible
 	icon_panel.visible = vis
+	name_panel.visible = vis and name_t > 0.0
+	name_panel.modulate.a = clampf(name_t / 0.4, 0.0, 1.0)

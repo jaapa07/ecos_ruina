@@ -49,6 +49,8 @@ func _ready() -> void:
 		await run_historia()
 	elif "--clima" in args:
 		await run_clima()
+	elif "--revanche" in args:
+		await run_revanche()
 	elif "--regiao5" in args:
 		await run_regiao5()
 	elif "--regiao4" in args:
@@ -2622,6 +2624,8 @@ func run_equip() -> void:
 	await frames(4)
 	await shot("montar")
 	await close_menus()
+	await close_menus()
+	await _lanca_golpes()
 
 ## Interiores das casas e missões da vila
 func enter_house(door: Vector2i, map_id: String) -> bool:
@@ -2751,7 +2755,7 @@ func run_clima() -> void:
 	for k in fx.groups:
 		if fx.groups[k].visible:
 			vis += 1
-	check("Interior sem partículas de clima", vis == 0 and fx.tint.color == Color.WHITE)
+	check("Interior sem partículas de clima", vis == 0 and fx.tint.color.is_equal_approx(Luz.tom(W.map_id)))     # só a luz do ambiente, nada do clima
 	check("Interior: multiplicadores neutros", Game.weather_mult("flora") == 1.0 and Game.weather_speed_mult("pedra") == 1.0 and Game.weather_vigor_mult() == 1.0)
 	await leave_house()
 	check("Voltar à mesma zona mantém o clima", Weather.now() == before, "%s -> %s" % [before, Weather.now()])
@@ -2875,6 +2879,13 @@ func run_clima() -> void:
 	await _clima_shot("neve", "desfiladeiro", "from_vila")
 	await _clima_shot("frio", "desfiladeiro", "from_vila")
 	await _clima_shot("calor", "minas_entrada", "from_desfiladeiro")
+	# 12) Ventania: partículas próprias, na horizontal, só enquanto o clima dura
+	await _clima_shot("ventania", "ponte_espiritual", "default")
+	check("Ventania: folhas, rajadas e poeira próprias visíveis", fx.groups.has("ventania") and fx.groups["ventania"].visible and fx.groups["ventania"].get_children().filter(func(p): return p.emitting).size() == 3)
+	check("Ventania: sopro na horizontal e leve (até 60 partículas)", fx.groups["ventania"].get_children().all(func(p): return p.direction.x > 0.9 and abs(p.direction.y) < 0.1) and fx.groups["ventania"].get_children().reduce(func(n, p): return n + p.amount, 0) <= 60)
+	Weather.change_to("sol")
+	await secs(4.0)
+	check("Ventania some quando o tempo muda", not fx.groups["ventania"].visible)
 	check("Sem erros de script durante o teste de clima", true)
 
 # ================================================================ CONTRATOS EM GRUPO (dupla / trio)
@@ -6245,10 +6256,10 @@ func r5_epilogo() -> void:
 	var ok := await exit_to("salao_harmonia", 38 * 16.0 + 8.0, 8.0)
 	check("R5: o Salão da Harmonia abre as provas", ok and Game.quest_active("provas_harmonia"))
 	r4_heal()
-	await goto(tpos(19, 34), 8.0, 30.0)
-	await frames(20)
-	await r5_fight_area([], 200.0, 300.0)
-	await secs(1.0)
+	Game.behavior = "atacar"
+	for id in ["cervo", "ferreiro"]:
+		var res := await rev_vencer(id)
+		check("R5: eco vencido na arena original (%s)" % id, res == "vitoria" and Game.has_flag("rev_%s_ok" % id) and W.map_id == "salao_harmonia", res)
 	check("R5: Prova da Floresta e das Minas vencida", Game.has_flag("prova1_ok"))
 
 func r5_criaturas() -> void:
@@ -6455,6 +6466,8 @@ func run_anim() -> void:
 			best.take_damage(99999.0, P.global_position, {"src": "heroi", "knock": 60.0})
 			for f in 20:
 				await frames(3)
+				if not is_instance_valid(best):
+					break
 				await shot_at("endie_%02d" % f, best, 120, 80)
 	if part in ["all", "fx"]:
 		W.load_map("desfiladeiro")
@@ -6735,6 +6748,451 @@ func unit_interface() -> void:
 func check_dummy(_c: bool) -> void:
 	pass
 
+# =============================================================== HUD ENXUTO E CONTROLE
+## Quadros do HUD (e botões de toque) que se sobrepõem ou saem da tela. Vazio = tudo certo.
+func hud_clashes() -> Array:
+	var rs: Dictionary = main.ui.hud.visible_rects()
+	if TouchControls.active and TouchControls.instance._root.visible:
+		for i in TouchControls.LAYOUT.size():
+			var t: TouchScreenButton = TouchControls.instance._buttons[i]
+			rs["botão " + str(TouchControls.LAYOUT[i][1])] = Rect2(t.position, Vector2(28, 28) * t.scale)
+	var out: Array = []
+	var ks: Array = rs.keys()
+	for i in ks.size():
+		var a: Rect2 = rs[ks[i]]
+		if not Rect2(0, 0, 480, 270).encloses(a):
+			out.append("%s fora da tela %s" % [ks[i], a])
+		for j in range(i + 1, ks.size()):
+			if str(ks[i]).begins_with("botão") and str(ks[j]).begins_with("botão"):
+				continue
+			if a.intersects(rs[ks[j]]):
+				out.append("%s x %s" % [ks[i], ks[j]])
+	return out
+
+func _hud_text_ok() -> String:
+	var H: Hud = main.ui.hud
+	for pr in [[H._obj, H._obj_lab], [H._hint, H._hint_lab], [H._prompt, H._prompt_lab], [H._cap, H._cap_lab], [H._note, H._note_lab], [H._cr_panel, H._cr_name]]:
+		if not pr[0].visible:
+			continue
+		var w := 0
+		var ls: PackedStringArray = pr[1].text.split("\n")
+		for l in ls:
+			w = maxi(w, l.length() * 8)
+		if pr[1].position.x + w > pr[0].size.x or pr[1].position.y + ls.size() * 10 - 2 > pr[0].size.y:
+			return "%s em %s" % [pr[1].text, pr[0].size]
+	return ""
+
+class ChefeFalso extends Node2D:
+	var alive_flag := true
+	var shown_name := "Cavaleiro Sem Rosto"
+	var hp := 600.0
+	var max_hp := 1000.0
+	var garantida := false
+	var species_id := "brotisco"
+	var level := 5
+	func is_controlled() -> bool:
+		return false
+
+func unit_hud(touch: bool) -> void:
+	var tag := "toque" if touch else "teclado"
+	var H: Hud = main.ui.hud
+	TouchControls.instance.apply_prefs()
+	for t in H.toasts:
+		t["life"] = 0.0
+	await secs(9.0)
+	P.set_busy(false)
+	check("HUD (%s): parado há um tempo, só ficam os quadros dos cantos" % tag, hud_clashes().is_empty(), str(hud_clashes()))
+	await shot("hud_%s_repouso" % tag)
+	# área coberta em repouso (sem objetivo nem avisos)
+	H._obj_t = 0.0; H._idle_t = 100.0
+	await frames(3)
+	var area := 0.0
+	var rs: Dictionary = H.visible_rects()
+	for k in rs:
+		area += rs[k].get_area()
+	check("HUD (%s): em repouso cobre menos de 9%% da tela, sem objetivo nem nomes" % tag, area < 480.0 * 270.0 * 0.09 and not rs.has("objetivo") and not rs.has("nota") and not rs.has("nome do clima"), "%.1f%% %s" % [area / 1296.0, rs.keys()])
+	# objetivo: volta quando o herói fica parado e some ao fim do tempo
+	H._idle_t = 0.0
+	await secs(Hud.OBJ_IDLE + 0.5)
+	var back: bool = H._obj.visible
+	await secs(Hud.OBJ_SECS + 0.5)
+	check("HUD (%s): objetivo volta com o herói parado e recolhe sozinho" % tag, back and not H._obj.visible)
+	# modo da criatura: o nome só aparece quando muda
+	var b0: String = Game.behavior
+	W.cycle_behavior()
+	await frames(3)
+	var named: bool = H._note.visible and H._note_lab.text.begins_with("Modo: ")
+	await secs(Hud.NOTE_SECS + 0.3)
+	check("HUD (%s): modo da criatura vira ícone e só mostra o nome ao trocar" % tag, named and not H._note.visible and H._cr_beh.visible)
+	Game.behavior = b0
+	# tudo ao mesmo tempo
+	Game.swap_cd = 6.0
+	P.eco_cd[0] = 12.0
+	Game.skill_cd[Game.active_ind()["uuid"]] = 5.0
+	W.set_physics_process(false); W.set_process(false)
+	var chefe := ChefeFalso.new()
+	add_child(chefe)
+	H.boss = chefe
+	Weather.fx.name_t = 3.0
+	H._note_t = 3.0
+	H._obj_t = 7.0
+	H._idle_t = 0.0
+	H._obj_text = ""     # força mostrar de novo
+	W.current_prompt = "Falar com a Anciã Maru"
+	var probs: Array = []
+	for nome in ["Torre das Duas Sombras — Hélices e Gêmeos", "Descansou — equipe recuperada"]:
+		main.ui.banner(nome)
+		for t2 in ["Não é possível salvar agora (combate/captura).", "Nova técnica: Investida! Segure a esquiva e ataque para atravessar os inimigos.", "Comprou Tônico."]:
+			main.ui.toast(t2)
+		W.current_prompt = "Falar com a Anciã Maru"
+		await frames(30)
+		probs.append_array(hud_clashes())
+		if _hud_text_ok() != "":
+			probs.append("texto passa do quadro: " + _hud_text_ok())
+	var seen: Dictionary = H.visible_rects()
+	check("HUD (%s): chefe, faixa, clima, reservas, Ecos, prompt, objetivo e avisos juntos sem sobreposição" % tag,
+		probs.is_empty() and seen.has("chefe") and seen.has("faixa") and seen.has("reserva 2") and seen.has("eco 2") and seen.has("prompt") and seen.has("objetivo"), "%s | %s" % [probs, seen.keys()])
+	await shot("hud_%s_cheio" % tag)
+	H.boss = null
+	# captura: com o alvo na mira e canalizando
+	P.aiming = true
+	W.current_prompt = ""
+	P.cap_target = chefe
+	P.set_physics_process(false)
+	await frames(5)
+	probs = hud_clashes()
+	if _hud_text_ok() != "":
+		probs.append(_hud_text_ok())
+	await shot("hud_%s_captura" % tag)
+	P.cap_state = "canal"
+	await frames(5)
+	probs.append_array(hud_clashes())
+	check("HUD (%s): quadro da captura sem sobreposição e com o texto inteiro" % tag, probs.is_empty() and H._cap.visible, str(probs))
+	P.aiming = false; P.cap_state = ""; P.cap_target = null
+	chefe.queue_free()
+	P.set_physics_process(true)
+	W.set_physics_process(true); W.set_process(true)
+	# faixa sem chefe fica no terço de cima
+	main.ui.banner("Santuário da Seiva — Câmaras Profundas")
+	await frames(30)
+	check("HUD (%s): faixa do mapa no terço superior, sem cobrir nada" % tag, H._banner.visible and H._banner.position.y + H._banner.size.y <= 90.0 and hud_clashes().is_empty(), str(hud_clashes()))
+	await shot("hud_%s_faixa" % tag)
+	await secs(3.0)
+	check("HUD (%s): faixa some sozinha" % tag, not H._banner.visible)
+	# dica do tutorial (a mais comprida)
+	var fl: Dictionary = Game.flags.duplicate()
+	for f in ["falou_maru", "tut_move", "tutorial_ok"]:
+		Game.flags[f] = true
+	Game.flags.erase("primeira_captura")
+	W.current_prompt = "Interagir"
+	await frames(5)
+	probs = hud_clashes()
+	if _hud_text_ok() != "":
+		probs.append(_hud_text_ok())
+	check("HUD (%s): dica longa cabe no quadro e não cobre nada" % tag, H._hint.visible and probs.is_empty(), str(probs))
+	await shot("hud_%s_dica" % tag)
+	Game.flags = fl
+	Game.swap_cd = 0.0
+	Game.skill_cd.clear()
+	P.eco_cd[0] = 0.0
+
+func pad_btn(b: int, hold := 2) -> void:
+	for on in [true, false]:
+		var e := InputEventJoypadButton.new()
+		e.button_index = b
+		e.pressed = on
+		e.pressure = 1.0 if on else 0.0
+		Input.parse_input_event(e)
+		await frames(hold)
+
+func pad_axis(ax: int, v: float) -> void:
+	var e := InputEventJoypadMotion.new()
+	e.axis = ax
+	e.axis_value = v
+	Input.parse_input_event(e)
+	await frames(2)
+
+## O controle joga de verdade: eventos de botão e de eixo, os mesmos que o aparelho manda.
+func unit_pad() -> void:
+	var H: Hud = main.ui.hud
+	await close_menus()
+	P.set_busy(false)
+	Game.skill_cd.clear(); Game.swap_cd = 0.0
+	var faltam: Array = []
+	for act in Game.DEFAULT_KEYS:
+		var ok := false
+		for ev in InputMap.action_get_events(act):
+			ok = ok or Pad.is_pad_event(ev)
+		if not ok:
+			faltam.append(act)
+	check("Controle: toda ação do teclado tem um botão ou eixo", faltam.is_empty(), str(faltam))
+	var x0: Vector2 = P.global_position
+	await pad_axis(JOY_AXIS_LEFT_X, 0.9)
+	await frames(15)
+	var andou: float = P.global_position.distance_to(x0)
+	check("Controle: vira o último aparelho usado e as dicas trocam de nome", Pad.active and Game.k("{atacar} {interagir}") == "X A" and Game.key_label("guard") == "LT", Game.k("{atacar} {interagir}"))
+	await pad_axis(JOY_AXIS_LEFT_X, 0.0)
+	await frames(3)
+	var p1: Vector2 = P.global_position
+	await frames(8)
+	check("Controle: analógico move e solta sem deriva", andou > 8.0 and P.global_position.distance_to(p1) < 0.5, "%.1f" % andou)
+	var ed := InputEventJoypadButton.new(); ed.button_index = JOY_BUTTON_DPAD_LEFT; ed.pressed = true
+	Input.parse_input_event(ed)
+	await frames(15)
+	var moved: float = p1.x - P.global_position.x
+	var ed2 := InputEventJoypadButton.new(); ed2.button_index = JOY_BUTTON_DPAD_LEFT; ed2.pressed = false
+	Input.parse_input_event(ed2)
+	await frames(3)
+	check("Controle: direcional também move", moved > 8.0, "%.1f" % moved)
+	var st: Array = []
+	var ev := InputEventJoypadButton.new(); ev.button_index = JOY_BUTTON_X; ev.pressed = true
+	Input.parse_input_event(ev); await frames(2)
+	var ev2 := InputEventJoypadButton.new(); ev2.button_index = JOY_BUTTON_X; ev2.pressed = false
+	Input.parse_input_event(ev2); await frames(3)
+	st.append(P.state == Player.S.ATTACK)
+	await secs(1.0)
+	await pad_axis(JOY_AXIS_TRIGGER_LEFT, 1.0)
+	await frames(2)
+	st.append(P.state == Player.S.GUARD)
+	await pad_axis(JOY_AXIS_TRIGGER_LEFT, 0.0)
+	await secs(0.5)
+	st.append(P.state == Player.S.FREE)
+	await pad_btn(JOY_BUTTON_B, 1)
+	st.append(P.state == Player.S.DODGE)
+	await secs(1.2)
+	check("Controle: X ataca, LT defende (e solta), B esquiva", st == [true, true, true, true], str(st))
+	Game.inventory["selo_basico"] = 5
+	await pad_btn(JOY_BUTTON_RIGHT_SHOULDER)
+	var mirou: bool = P.aiming
+	await pad_axis(JOY_AXIS_TRIGGER_LEFT, 1.0)
+	await pad_axis(JOY_AXIS_TRIGGER_LEFT, 0.0)
+	await secs(0.3)
+	check("Controle: RB mira o selo e LT cancela", mirou and not P.aiming)
+	var a0: int = Game.active_idx
+	await pad_btn(JOY_BUTTON_LEFT_SHOULDER)
+	check("Controle: LB troca a criatura", Game.active_idx != a0)
+	await secs(1.0)
+	await pad_btn(JOY_BUTTON_Y)
+	check("Controle: Y usa a habilidade da criatura", not Game.skill_cd.is_empty(), str(Game.skill_cd))
+	var b0: String = Game.behavior
+	await pad_btn(JOY_BUTTON_LEFT_STICK)
+	check("Controle: L3 muda o comportamento", Game.behavior != b0)
+	Game.behavior = b0
+	Game.inventory["pocao"] = 3
+	Game.hero["hp"] = 10.0
+	await pad_axis(JOY_AXIS_TRIGGER_RIGHT, 1.0)
+	await pad_axis(JOY_AXIS_TRIGGER_RIGHT, 0.0)
+	check("Controle: RT bebe o tônico", Game.item_count("pocao") == 2 and float(Game.hero["hp"]) > 10.0)
+	P.eco_cd = [0.0, 0.0]
+	P.energy = Player.ENERGY_MAX
+	await pad_axis(JOY_AXIS_RIGHT_X, -1.0)
+	await pad_axis(JOY_AXIS_RIGHT_X, 0.0)
+	await secs(1.0)
+	var ec1: float = P.eco_cd[0]
+	P.energy = Player.ENERGY_MAX
+	await pad_axis(JOY_AXIS_RIGHT_X, 1.0)
+	await pad_axis(JOY_AXIS_RIGHT_X, 0.0)
+	check("Controle: analógico direito usa os dois Ecos", ec1 > 0.0 and P.eco_cd[1] > 0.0, "%s %s" % [ec1, P.eco_cd])
+	await secs(1.5)
+	await shot("pad_01_hud")
+	# menus
+	await pad_btn(JOY_BUTTON_START)
+	var s: MenuScreen = main.ui._top()
+	check("Controle: Start abre a pausa e o rodapé mostra os botões dele", s != null and s._foot_lab.text.find("A confirma") >= 0, s._foot_lab.text if s else "-")
+	await shot("pad_02_pausa")
+	var s0: int = s.sel
+	await pad_btn(JOY_BUTTON_DPAD_DOWN)
+	var s1: int = s.sel
+	await pad_axis(JOY_AXIS_LEFT_Y, 0.7)
+	await pad_axis(JOY_AXIS_LEFT_Y, 0.8)
+	await pad_axis(JOY_AXIS_LEFT_Y, 1.0)
+	var s2: int = s.sel
+	await secs(0.8)
+	var s3: int = s.sel
+	await pad_axis(JOY_AXIS_LEFT_Y, 0.0)
+	check("Controle: direcional e analógico andam um item por vez; segurar repete", s1 == s0 + 1 and s2 == s1 + 1 and s3 >= s2 + 2, "%d %d %d %d" % [s0, s1, s2, s3])
+	s.sel = 1
+	await pad_btn(JOY_BUTTON_A)
+	var dentro: String = main.ui._top().title
+	await pad_btn(JOY_BUTTON_B)
+	var volta: String = main.ui._top().title
+	await pad_btn(JOY_BUTTON_START)
+	check("Controle: A entra, B volta, Start fecha", dentro == "Equipe" and volta.begins_with("Pausa") and not main.ui.has_screen(), "%s / %s" % [dentro, volta])
+	await frames(10)
+	await pad_btn(JOY_BUTTON_RIGHT_STICK)
+	var mapa: bool = main.ui.has_screen() and main.ui._top().title.begins_with("Mapa")
+	await close_menus()
+	await pad_btn(JOY_BUTTON_BACK)
+	var eq: bool = main.ui.has_screen() and main.ui._top().title == "Equipe"
+	await close_menus()
+	check("Controle: R3 abre o mapa e View abre a equipe", mapa and eq)
+	main.ui.open_options()
+	await frames(3)
+	s = main.ui._top()
+	for i in s.items.size():
+		if str(s.items[i]["t"]).begins_with("Volume geral"):
+			s.sel = i
+	s._refresh()
+	var v0 := float(Game.prefs["master"])
+	await pad_btn(JOY_BUTTON_DPAD_LEFT)
+	check("Controle: direcional ajusta valores nas Opções", float(Game.prefs["master"]) < v0)
+	s.sel = s.items.size() - 1
+	s._clamp_scroll()
+	await pad_btn(JOY_BUTTON_A)
+	check("Controle: tela com todos os botões", main.ui._top().title == "Botões do controle" and main.ui._top().items.size() == 16)
+	await shot("pad_03_botoes")
+	await close_menus()
+	Game.prefs["master"] = v0
+	# apelido: A grava, sem mexer no menu de trás
+	main.ui.open_team()
+	await pad_btn(JOY_BUTTON_A)
+	for i in main.ui._top().items.size():
+		if str(main.ui._top().items[i]["t"]).begins_with("Apelido"):
+			main.ui._top().sel = i
+	await pad_btn(JOY_BUTTON_A)
+	var le: LineEdit = main.ui._rename_le
+	var abriu: bool = le != null and is_instance_valid(le)
+	if abriu:
+		le.text = "Folha"
+	await pad_btn(JOY_BUTTON_A)
+	check("Controle: apelido confirma com A", abriu and main.ui._top().title == "Equipe" and Game.individuals[Game.team[0]].get("apelido", "") == "Folha" and main.ui._top().active)
+	Game.individuals[Game.team[0]]["apelido"] = ""
+	await close_menus()
+	# falas
+	main.ui.dialog(["Maru: Primeira fala.", "Maru: Segunda fala."], Callable())
+	await frames(3)
+	var nn := 0
+	while H.dlg_active and nn < 8:
+		await pad_btn(JOY_BUTTON_A)
+		nn += 1
+	check("Controle: A passa as falas", not H.dlg_active and nn <= 4, str(nn))
+	# nomes por modelo e volta ao teclado
+	var ps: bool = Pad.family_of("PS4 Controller") == "ps" and Pad.family_of("Nintendo Switch Pro Controller") == "nintendo" and Pad.family_of("Xbox Wireless Controller") == "xbox"
+	var kv := InputEventKey.new(); kv.physical_keycode = KEY_W; kv.keycode = KEY_W; kv.pressed = true
+	Input.parse_input_event(kv); await frames(2)
+	var kv2 := InputEventKey.new(); kv2.physical_keycode = KEY_W; kv2.keycode = KEY_W; kv2.pressed = false
+	Input.parse_input_event(kv2); await frames(2)
+	check("Controle: nomes por modelo; ao usar o teclado as dicas voltam às teclas", ps and not Pad.active and Game.k("{atacar} {interagir}") == "J E", Game.k("{atacar} {interagir}"))
+	Game.rebind("attack", KEY_L)
+	var keep_pad := false
+	for ev3 in InputMap.action_get_events("attack"):
+		keep_pad = keep_pad or ev3 is InputEventJoypadButton
+	Game.reset_keys()
+	check("Controle: remapear uma tecla não desliga o botão do controle", keep_pad)
+
+## No toque, avisos com um menu aberto não ficam sob as setas, o OK ou o Voltar (nos três arranjos).
+func unit_toast_nav() -> void:
+	var H: Hud = main.ui.hud
+	var bad: Array = []
+	for lado in ["laterais", "direita", "esquerda"]:
+		Game.prefs["setas_lado"] = lado
+		TouchControls.instance.apply_prefs()
+		main.ui.open_pause()
+		await frames(3)
+		main.ui.toast("Não é possível salvar agora (combate/captura). Aviso " + lado)
+		await frames(20)
+		for t in H.toasts:
+			if not t["shown"] or t["out"]:
+				continue
+			for k in 4:
+				var c: Vector2 = TouchControls.nav_pos(k)
+				if Rect2(t["node"].position, t["node"].size).intersects(Rect2(c - Vector2(18, 18), Vector2(36, 36))):
+					bad.append("%s botão %d" % [lado, k])
+		if lado == "laterais":
+			await shot("ui_45_toque_menu_aviso")
+		await close_menus()
+	Game.prefs["setas_lado"] = "laterais"
+	TouchControls.instance.apply_prefs()
+	check("HUD (toque): avisos nos menus não cobrem as setas, o OK nem o Voltar", bad.is_empty(), str(bad))
+
+## Com o controle na mão os botões de toque somem; no primeiro toque voltam.
+func unit_pad_touch() -> void:
+	await frames(40)
+	var tc := TouchControls.instance
+	var antes: bool = tc._root.visible
+	await pad_btn(JOY_BUTTON_LEFT_STICK)
+	await frames(5)
+	var some: bool = not tc._root.visible and Game.k("{atacar}") == "X"
+	var t := InputEventScreenTouch.new(); t.index = 0; t.position = Vector2(240, 20); t.pressed = true
+	Input.parse_input_event(t); await frames(3)
+	var t2 := InputEventScreenTouch.new(); t2.index = 0; t2.position = Vector2(240, 20); t2.pressed = false
+	Input.parse_input_event(t2); await frames(30)
+	check("Controle no celular: botões de toque somem e voltam no primeiro toque", antes and some and tc._root.visible and Game.k("{atacar}") == "a Espada", "%s %s %s" % [antes, some, tc._root.visible])
+
+## Fonte: maiúscula acentuada é maior que a minúscula (o acento sobe acima da linha) e os sinais usados existem.
+func unit_font() -> void:
+	var f := Fonts.pixel()
+	var ruins: Array = []
+	var ts := TextServerManager.get_primary_interface()
+	var rid: RID = f.get_rids()[0]
+	for par in [["Á", "á"], ["É", "é"], ["Ê", "ê"], ["Í", "í"], ["Ó", "ó"], ["Ô", "ô"], ["Õ", "õ"], ["Ú", "ú"], ["Ã", "ã"], ["Â", "â"], ["Ç", "ç"]]:
+		var hs: Array = []
+		for ch in par:
+			f.get_string_size(ch, HORIZONTAL_ALIGNMENT_LEFT, -1, 8)
+			var gi: int = ts.font_get_glyph_index(rid, 8, ch.unicode_at(0), 0)
+			hs.append(ts.font_get_glyph_size(rid, Vector2i(8, 0), gi).y)
+		if hs[0] <= hs[1]:
+			ruins.append("%s %s" % [par, hs])
+	for ch2 in "▸●⚠▲▼★•…—←→↑↓":
+		if not f.has_char(ch2.unicode_at(0)):
+			ruins.append(ch2)
+	check("Fonte: maiúsculas acentuadas mais altas que as minúsculas e sinais do jogo presentes", ruins.is_empty(), str(ruins))
+
+## Nenhuma linha cortada em Opções, Jornada e Inventário, no teclado e no toque.
+func unit_lists() -> void:
+	for touch in [false, true]:
+		TouchControls.active = touch
+		var cut: Array = []
+		for op in ["open_options", "open_journey", "open_inventory", "open_team", "open_map"]:
+			await close_menus()
+			main.ui.call(op)
+			await frames(2)
+			var s: MenuScreen = main.ui._top()
+			for i in s.items.size():
+				s.sel = i
+				s._clamp_scroll()
+				s._refresh()
+				var r: Label = s._rows[i - s.scroll]
+				if r.text.length() * 8.0 > r.size.x + 1.0:
+					cut.append("%s: %s" % [op, r.text])
+		check("Listas (%s): nenhuma linha cortada em Opções, Jornada, Inventário, Equipe e Mapa" % ("toque" if touch else "teclado"), cut.is_empty(), str(cut))
+		await close_menus()
+	# etapa de missão comprida (não há como abreviar): a linha selecionada desliza até o fim e volta
+	TouchControls.active = true
+	main.ui.open_diary()
+	await frames(2)
+	var d: MenuScreen = main.ui._top()
+	for i in d.items.size():
+		if str(d.items[i]["t"]).begins_with("    "):
+			d.sel = i
+			break
+	d._refresh()
+	var ini: float = d._mq_lab.position.x
+	var menor := 0.0
+	var fim: float = d._mq.size.x - d._mq_lab.text.length() * 8.0
+	for k in 120:
+		await frames(6)
+		menor = minf(menor, d._mq_lab.position.x)
+	check("Listas: linha comprida selecionada desliza até mostrar o fim", d._mq.visible and ini == 0.0 and fim < 0.0 and absf(menor - fim) <= 2.0, "%s de %s: %s" % [menor, fim, d._mq_lab.text])
+	await close_menus()
+	TouchControls.active = false
+
+## Equipe cheia, Ecos e itens para as verificações do HUD.
+func hud_setup() -> void:
+	for sid in ["brotisco", "cascalito", "lumipim"]:
+		Game.team.append(r4_ind(sid, 12)["uuid"])
+	for it in Data.items:
+		if not str(it).begins_with("selo") and it != "pocao":
+			Game.give_item(it, 1)
+	Game.grant_eco("raiz_viva"); Game.grant_eco("ruptura_ignea")
+	Game.fragments = 1250
+	Game.set_flag("falou_maru"); Game.set_flag("primeira_captura"); Game.set_flag("tut_command"); Game.set_flag("tut_rest")
+	for f in ["tut_move", "tut_attack", "tut_dodge", "tut_guard", "tutorial_ok"]:
+		Game.set_flag(f)
+	Game.team_changed.emit()
+	W.refresh_companion(true)
+	await frames(10)
+
 ## Passeio visual pela interface (screenshots em $SHOTS_DIR ou /tmp/shots): diálogos com retrato, avisos, menus, opções, toque.
 func run_interface() -> void:
 	await frames(5)
@@ -6787,6 +7245,13 @@ func run_interface() -> void:
 		if Game.is_equipment(id) and Game.rarity_of(id) >= 3:
 			Game.inventory[id] = 1
 			break
+	await unit_font()
+	await hud_setup()
+	for m in Data.maps:
+		Game.set_flag("visitou_" + m)
+	await unit_lists()
+	await unit_hud(false)
+	await unit_pad()
 	main.ui.open_pause()
 	await frames(10)
 	await shot("ui_30_pausa")
@@ -6822,8 +7287,46 @@ func run_interface() -> void:
 	Game.set_flag("viu_legenda_toque")
 	Game.prefs["toque_tamanho"] = 1.0
 	TouchControls.instance.apply_prefs()
-	await frames(10)
+	await frames(40)
 	await shot("ui_40_toque_hud")
+	var slots0: Array = Game.eco_slots.duplicate()
+	Game.eco_slots = ["", ""]
+	await frames(3)
+	var bt: Array = []
+	for i in TouchControls.LAYOUT.size():
+		if TouchControls.ECOS.has(TouchControls.LAYOUT[i][1]):
+			bt.append([TouchControls.instance._buttons[i], TouchControls.LAYOUT[i][2]])
+	check("Toque: sem Eco equipado, os botões de Eco não aparecem", bt.size() == 2 and not bt[0][0].visible and not bt[1][0].visible)
+	Game.eco_slots = ["raiz_viva", "olhar_velado"]
+	P.energy = 999.0
+	P.eco_cd[0] = 0.0
+	P.eco_cd[1] = 0.0
+	await frames(3)
+	await shot("ui_45_toque_ecos")
+	var cds: Array = []
+	for k in 2:
+		P.energy = 999.0
+		for ap in [true, false]:
+			var te := InputEventScreenTouch.new()
+			te.index = 3
+			te.position = get_tree().root.get_final_transform() * (bt[k][1] as Vector2)
+			te.pressed = ap
+			Input.parse_input_event(te)
+			await frames(4)
+		cds.append(P.eco_cd[k])
+	check("Toque: os dois botões de Eco aparecem e usam o Eco equipado", bt[0][0].visible and bt[1][0].visible and cds[0] > 0.0 and cds[1] > 0.0, str(cds))
+	await frames(40)
+	TouchControls.instance.show_legend()
+	await frames(4)
+	await shot("ui_46_toque_legenda")
+	TouchControls.instance._close_legend()
+	await frames(40)
+	Game.prefs["toque_tamanho"] = 1.4     # o pior caso: botões no tamanho máximo
+	await unit_hud(true)
+	await unit_pad_touch()
+	await unit_toast_nav()
+	Game.prefs["toque_tamanho"] = 1.0
+	TouchControls.instance.apply_prefs()
 	main.ui.dialog(["Maru: No toque, o OK fica no canto e a fala nunca passa por baixo dele. " + "Mais texto para encher a caixa e conferir a margem. ".repeat(3)], Callable())
 	await frames(500)
 	await shot("ui_41_toque_fala")
@@ -6840,13 +7343,14 @@ func run_interface() -> void:
 	await frames(10)
 	await shot("ui_43_toque_setas_direita")
 	await close_menus()
-	await frames(5)
+	await frames(40)
 	await shot("ui_44_toque_botoes_grandes")
+	Game.eco_slots = slots0
 	Game.reset_prefs()
 
 
 # ================================================================ QA (auditoria de interface, textos e mapas)
-## Uso: -- --e2e --qa [--so-menus|--so-mapas]  (com xvfb + opengl3 para as fotos em $SHOTS_DIR ou /tmp/shots/qa_*.png).
+## Uso: -- --e2e --qa [--so-menus|--so-mapas] [--mapas=a,b|--fatia=k/n]  (com xvfb + opengl3 para as fotos em $SHOTS_DIR ou /tmp/shots/qa_*.png).
 ## Lista achados "QA:" no log; reprova só nos itens objetivos (marcador sem troca, spawn em parede, saída sem destino).
 var qa_n := 0
 var qa_hard := 0
@@ -6947,6 +7451,8 @@ func qa_menus() -> void:
 	for f in ["lenhador_morto", "cervo_morto", "vigia_morto", "ferreiro_morto"]:
 		Game.set_flag("mem_" + f)
 	await qa_open("diario", func(): ui.open_pause(); ui.open_diary())
+	for mid in Data.maps:
+		Game.set_flag("visitou_" + mid)     # nomes de verdade no mapa, não "???"
 	await qa_open("mapa", func(): ui.open_pause(); ui.open_map())
 	await qa_open("jornada", func(): ui.open_pause(); ui.open_journey())
 	await qa_open("opcoes", func(): ui.open_pause(); ui.open_options())
@@ -7092,6 +7598,10 @@ func qa_map(id: String, overview: bool) -> void:
 	if overview and DisplayServer.get_name() != "headless":
 		main.ui.hud.hud_hidden = true
 		W.darkness.visible = false
+		await frames(60)
+		await advance_dialogs()
+		await frames(50)          # a faixa com o nome do mapa some
+		await shot("qa_limpo_" + id)
 		var z: float = min(480.0 / (W.W * 16.0), 270.0 / (W.H * 16.0))
 		W.camera.top_level = true
 		W.camera.limit_right = 100000; W.camera.limit_bottom = 100000; W.camera.limit_left = -100000; W.camera.limit_top = -100000
@@ -7155,7 +7665,275 @@ func run_qa() -> void:
 		qa_flags_all()
 		var ids: Array = Data.maps.keys()
 		ids.sort()
+		# --mapas=a,b só esses; --fatia=k/n divide a varredura entre processos (ex.: 0/3, 1/3, 2/3)
+		for a in args:
+			if a.begins_with("--mapas="):
+				ids = Array(a.trim_prefix("--mapas=").split(","))
+			elif a.begins_with("--fatia="):
+				var kn: PackedStringArray = a.trim_prefix("--fatia=").split("/")
+				var todos := ids
+				ids = []
+				for i in todos.size():
+					if i % int(kn[1]) == int(kn[0]):
+						ids.append(todos[i])
+		W.show_deco = DisplayServer.get_name() != "headless"     # fotos com partículas e luz, como o jogador vê
+		print("QA: %d mapas nesta varredura" % ids.size())
 		for id in ids:
 			await qa_map(id, true)
 	print("QA: total de achados = %d (objetivos: %d)" % [qa_n, qa_hard])
 	check("QA: sem achados objetivos (marcadores, spawns, saídas)", qa_hard == 0, str(qa_hard))
+
+## Lança de Cobre: arma e golpe próprios (estocada nos dois primeiros golpes); as outras armas seguem com a espada.
+func _lanca_golpes() -> void:
+	var antes: String = Game.equipment["arma"]
+	Game.give_item("lanca_cobre", 1)
+	Game.equip("lanca_cobre")
+	W.load_map("bosque_lanternas", "from_vila")
+	await secs(4.0)
+	for d in [Vector2.RIGHT, Vector2.DOWN]:
+		await face(d)
+		Input.action_press("attack")
+		await frames(2)
+		Input.action_release("attack")
+		var golpe := false
+		var n := 0
+		var reto := true
+		while n < 24:
+			await frames(1)
+			n += 1
+			for f in W.fx_layer.get_children():
+				if f is Fx and f.mode == "lanca":
+					if not golpe:
+						await shot_at("lanca_%s" % Art.dir_name(d), P)
+					golpe = true
+			if P.state == Player.S.ATTACK and P._sword.visible:
+				reto = reto and is_equal_approx(P._sword.rotation, P.aim_dir.angle())
+		check("Lança de Cobre: estocada reta com golpe próprio (%s)" % Art.dir_name(d), golpe and reto and P._sword.texture == Art.sprite_tex("fx_lanca_arma"))
+		await secs(0.6)
+	Game.equip(antes)
+	await face(Vector2.RIGHT)
+	await attack_tap()
+	await frames(8)
+	check("Outras armas continuam com a lâmina da espada", P._sword.texture == Art.sprite_tex("fx_sword"))
+	await secs(0.6)
+
+# ================================================================ PROVAS DA HARMONIA (--revanche): vence, perde e desiste
+const REV_ARENA := {"cervo": [24, 18], "ferreiro": [21, 17], "bruxa": [20, 17], "cavaleiro": [22, 17], "rei": [28, 21]}
+
+## Vai ao pedestal, confirma o desafio e espera a arena abrir.
+func rev_entrar(id: String) -> bool:
+	await goto(Vector2(19 * 16.0 + 8.0, P.global_position.y), 6.0, 20.0)   # sai da frente do pedestal: o caminho do bot não o contorna
+	await goto(ent_by_id("eco_" + id).global_position + Vector2(0, 26), 6.0, 30.0)
+	await shot_at("rev_pedestal_" + id, ent_by_id("eco_" + id), 160, 120, -24)
+	await use_ent("eco_" + id, Vector2(0, 24), Vector2.UP)
+	if not main.ui.has_screen():
+		print("  [info] pedestal %s sem resposta: herói em %s, pedestal em %s, aviso '%s'" % [id, str(P.global_position), str(ent_by_id("eco_" + id).global_position), W.current_prompt])
+		return false
+	await shot("rev_desafio_" + id)
+	await menu_pick("Confirmar")
+	await wait_map(str(Revanche.ecos()[id]["mapa"]))
+	if Revanche.atual != id:
+		print("  [info] prova %s não abriu: mapa %s, atual '%s', telas %s, transição %s" % [id, W.map_id, Revanche.atual, str(main.ui.stack.map(func(m): return m.title)), W.transition_busy])
+	await close_menus()
+	return Revanche.atual == id and W.map_id == str(Revanche.ecos()[id]["mapa"])
+
+func rev_despertar(id: String) -> Node:
+	if id == "rei":
+		await goto(tpos(28, 26), 6.0, 30.0)
+	await goto(tpos(REV_ARENA[id][0], REV_ARENA[id][1]), 6.0, 60.0)
+	await frames(20)
+	return find_boss(id)
+
+func rev_lutar(id: String, b: Node, timeout := 600.0) -> String:
+	match id:
+		"cervo": return await fight_cervo(b, timeout)
+		"ferreiro": return await fight_ferreiro(b, timeout)
+		"bruxa": return await fight_bruxa(b, timeout)
+	var t := 0.0
+	while t < timeout and is_instance_valid(b) and b.alive_flag:
+		if P.state == Player.S.DEAD:
+			return "morreu"
+		var before := frame_count
+		if id == "rei":
+			await r5_rei_step(b)
+		else:
+			await r4_cav_step(b)
+		if frame_count == before:
+			await frames(1)
+		t += float(frame_count - before) / 60.0
+	release_moves()
+	return _fim_luta(b, t)
+
+## Luta de verdade até vencer; cada derrota volta ao Salão (até 4 tentativas).
+func rev_vencer(id: String) -> String:
+	var res := ""
+	for i in 4:
+		if not await rev_entrar(id):
+			return "não entrou"
+		var b := await rev_despertar(id)
+		if b == null or not b.activated:
+			return "não despertou"
+		await secs(2.2)
+		await shot("rev_luta_" + id)
+		var poc := Game.item_count("pocao")
+		res = await rev_lutar(id, b)
+		release_moves()
+		print("  [info] prova %s, tentativa %d: %s, %d poções" % [id, i + 1, res, poc - Game.item_count("pocao")])
+		await wait_map("salao_harmonia", 12.0)
+		await secs(1.0)
+		if res != "morreu":
+			break
+	return res
+
+## O que a revanche nunca pode mexer: Ecos, artefatos, checkpoint e flags de história.
+func rev_foto() -> Dictionary:
+	var fl: Array = Game.flags.keys().filter(func(f): return not (str(f).begins_with("rev_") or str(f).begins_with("prova") or str(f).begins_with("visitou_") or str(f).begins_with("quest_")))
+	fl.sort()
+	return {"flags": fl, "ecos": Game.ecos.duplicate(), "slots": Game.eco_slots.duplicate(), "cp": Game.checkpoint.duplicate(true), "chests": Game.chests.size()}
+
+func run_revanche() -> void:
+	const SLOT := 4
+	await r5_setup(SLOT)
+	Game.hero["level"] = 24
+	for u in Game.team:
+		Game.individuals[u]["nivel"] = 24
+	for f in ["harmonia_aberta", "ione_livre", "rei_morto", "epilogo_visto", "chegou_aurora", "arauto_partiu", "arauto_nave_partiu"]:
+		Game.set_flag(f)
+	Game.grant_eco("harmonia")
+	Game.give_item("pocao", 60)
+	Game.checkpoint = {"map": "acampamento_aurora", "spawn": "from_harmonia", "shrine": ""}
+	r4_heal()
+	Game.behavior = "atacar"
+	W.load_map("salao_harmonia", "from_acampamento")
+	await frames(20)
+	await advance_dialogs()
+	await shot("rev_salao")
+	check("Salão: um pedestal por guardião, sem ondas de inimigos comuns", ["cervo", "ferreiro", "bruxa", "cavaleiro", "rei"].all(func(i): return ent_by_id("eco_" + i) != null) and W.enemies().is_empty())
+	check("Salão: a segunda sala começa trancada", door_closed_at(18, 27) and door_closed_at(18, 14) and door_closed_at(32, 6))
+	# --fotos=cervo,rei: só fotografa essas lutas (xvfb) e termina
+	for a: String in args:
+		if a.begins_with("--fotos="):
+			W.show_deco = true
+			Game.god_mode = true
+			for id in a.trim_prefix("--fotos=").split(","):
+				await Revanche.iniciar(W, id)
+				await advance_dialogs()
+				await rev_despertar(id)
+				for k in 5:
+					await secs(1.6)
+					var alvo: Node2D = find_boss(id)
+					if alvo:
+						P.global_position = alvo.global_position + Vector2(-46, 40)
+						await frames(4)
+					await shot("luta_%s_%d" % [id, k])
+				await Revanche.sair(W)
+				await frames(20)
+			return
+	var foto := rev_foto()
+	# ---- as cinco arenas carregam limpas, com as peças da luta
+	for id in Revanche.ecos():
+		await Revanche.iniciar(W, id)
+		await frames(6)
+		var b := find_boss(id)
+		var tipos := {}
+		for d in W.ent_defs:
+			tipos[d["type"]] = int(tipos.get(d["type"], 0)) + 1
+		var pecas: bool = {"ferreiro": int(tipos.get("valve", 0)) == 4, "cavaleiro": int(tipos.get("balestra", 0)) == 2}.get(id, true)
+		check("Arena da prova (%s): chefe, peças da luta e portal de volta" % id, Revanche.on() and b != null and pecas and ent_by_id("rev_saida") != null, str(tipos))
+		check("Arena da prova (%s): sem saídas, santuário, baús nem moradores" % id, not tipos.keys().any(func(k): return k in ["exit", "shrine", "chest", "npc", "sign", "cristal_ione", "elo"]))
+		check("Eco mais forte que o original (%s)" % id, b != null and b.max_hp > float(Data.bosses[id]["hp"]) * 1.4 and b.shown_name.begins_with("Eco: "), str(b.max_hp) if b else "-")
+		await shot("rev_arena_" + id)
+		# salvar no meio da prova grava o Salão, nunca a arena
+		check("Salvar na prova grava o Salão (%s)" % id, W.save_now(SLOT) and Game.location["map"] == "salao_harmonia")
+		await Revanche.sair(W)
+		await frames(4)
+		check("Portal devolve ao pedestal (%s)" % id, W.map_id == "salao_harmonia" and not Revanche.on() and P.global_position.distance_to(ent_by_id("eco_" + id).global_position) < 48.0)
+	check("Data.maps intacto: a arena original não muda", (Data.maps["santuario_c"]["entities"] as Array).any(func(e): return e["type"] == "exit") and str(Data.maps["santuario_c"]["tiles"][18])[0] == "r")
+	# ---- entrada e desistência pelo caminho do jogador
+	W.load_map("salao_harmonia", "from_acampamento")   # o laço acima terminou na terceira sala, ainda trancada
+	await frames(10)
+	var frag0 := Game.fragments
+	check("Pedestal abre o desafio e leva à arena", await rev_entrar("cervo"))
+	await goto(ent_by_id("rev_saida").global_position + Vector2(20, 0), 6.0, 20.0)
+	await secs(3.0)
+	await shot_at("rev_portal", P, 160, 120)
+	await use_ent("rev_saida", Vector2(14, 0), Vector2.LEFT)
+	await wait_map("salao_harmonia")
+	check("Portal da antessala devolve ao Salão", W.map_id == "salao_harmonia" and not Revanche.on())
+	await rev_entrar("cervo")
+	var c := await rev_despertar("cervo")
+	check("O eco desperta e a porta se fecha", c != null and c.activated and door_closed_at(19, 18) and W.active_boss == c)
+	await ui_press("pause")
+	await frames(4)
+	var top: MenuScreen = main.ui._top()
+	check("Pausa: 'Desistir da prova' é o último item", top != null and str(top.items[-1]["t"]) == "Desistir da prova")
+	await shot("rev_pausa")
+	await menu_pick("Desistir")
+	await menu_pick("Confirmar")
+	await wait_map("salao_harmonia")
+	await secs(0.5)
+	check("Desistir no meio da luta: Salão, sem chefe, sem flags da arena, jogo solto", W.map_id == "salao_harmonia" and W.active_boss == null and Game.tmp_flags.is_empty() and not get_tree().paused and P.state == Player.S.FREE and not W.frozen and not main.ui.has_screen())
+	check("Desistir não custa fragmentos nem dá recompensa", Game.fragments == frag0 and not Game.has_flag("rev_cervo_ok"))
+	await ui_press("pause")
+	await frames(4)
+	check("Fora da prova o menu de pausa não tem o item", main.ui._top().items.all(func(i): return str(i.get("t", "")) != "Desistir da prova"))
+	await close_menus()
+	# ---- derrota
+	var mortes0 := int(Game.stats["mortes"])
+	await rev_entrar("ferreiro")
+	var fe := await rev_despertar("ferreiro")
+	await secs(2.2)
+	Game.hero["hp"] = 1.0
+	P.inv_timer = 0.0
+	P.take_hit(50.0, fe.global_position, {"indefensavel": true})
+	check("Derrota na prova", P.state == Player.S.DEAD)
+	await wait_map("salao_harmonia", 10.0)
+	await secs(1.0)
+	check("Derrota: volta ao pedestal de vida cheia, sem perder fragmentos", W.map_id == "salao_harmonia" and Game.fragments == frag0 and float(Game.hero["hp"]) >= Game.hero_max_hp() and P.state == Player.S.FREE and int(Game.stats["mortes"]) == mortes0 + 1)
+	check("Derrota: nada sobra da arena", not Revanche.on() and Game.tmp_flags.is_empty() and not W.frozen and Game.can_save() and W.active_boss == null)
+	check("Desistência e derrota não mexem em história, Ecos nem checkpoint", rev_foto() == foto)
+	# ---- carregar um save no meio da prova encerra o modo
+	check("Nova entrada na prova", await rev_entrar("cervo"))
+	W.save_now(SLOT)
+	main.continue_from_slot(SLOT)
+	await frames(20)
+	await advance_dialogs()
+	check("Carregar save feito na prova: acorda no Salão, fora do modo", W.map_id == "salao_harmonia" and not Revanche.on())
+	W.load_map("santuario_c", "from_b")
+	await frames(6)
+	check("A arena original segue como a história a deixou", find_boss("cervo") == null and W.ent_defs.any(func(d): return d["type"] == "exit"))
+	W.load_map("salao_harmonia", "from_acampamento")
+	await frames(10)
+	# ---- vitórias de verdade, na ordem das salas
+	Game.behavior = "atacar"
+	for id in ["cervo", "ferreiro", "bruxa", "cavaleiro", "rei"]:
+		var cfg: Dictionary = Revanche.ecos()[id]
+		var itens0 := {}
+		for k in cfg["primeira"]:
+			itens0[k] = Game.fragments if k == "fragmentos" else Game.item_count(k)
+		var res := await rev_vencer(id)
+		check("Vitória real contra o eco (%s)" % id, res == "vitoria" and Game.has_flag("rev_%s_ok" % id) and Revanche.vitorias(id) == 1, res)
+		check("Recompensa da primeira vitória (%s)" % id, cfg["primeira"].keys().all(func(k): return (Game.fragments if k == "fragmentos" else Game.item_count(k)) >= int(itens0[k]) + int(cfg["primeira"][k])))
+		check("Volta limpa ao Salão (%s)" % id, W.map_id == "salao_harmonia" and not Revanche.on() and Game.tmp_flags.is_empty() and not W.dark_on and W.active_boss == null and P.state == Player.S.FREE)
+		if id == "ferreiro":
+			check("Prova da Floresta e das Minas abre a segunda sala", Game.has_flag("prova1_ok") and not door_closed_at(18, 27))
+		elif id == "cavaleiro":
+			check("Prova do Pântano e da Fortaleza abre a terceira sala", Game.has_flag("prova2_ok") and not door_closed_at(18, 14))
+	await shot("rev_salao_vencido")
+	check("Prova do Vazio abre o arquivo", Game.has_flag("prova3_ok") and not door_closed_at(32, 6))
+	check("Os cinco vencidos: Broche dos Cinco Ecos, uma única vez", Game.item_count("broche_cinco_ecos") == 1 and Game.has_flag("rev_todos_ok"))
+	var fim := rev_foto()
+	check("As vitórias não repetem história, Ecos, artefatos nem checkpoint", fim == foto, "diferem: %s" % str(fim.keys().filter(func(k): return str(fim[k]) != str(foto[k])).map(func(k): return "%s: %s -> %s" % [k, str(foto[k]).right(300), str(fim[k]).right(300)])))
+	# ---- repetir dá a recompensa menor
+	var f1 := Game.fragments
+	await Revanche.iniciar(W, "cervo")
+	await frames(6)
+	var c2 := find_boss("cervo")
+	c2.die("heroi")
+	await wait_map("salao_harmonia", 10.0)
+	await secs(0.5)
+	check("Repetir a prova dá a recompensa de repetição, sem segundo broche", Game.fragments == f1 + int(Revanche.ecos()["cervo"]["repete"]["fragmentos"]) and Revanche.vitorias("cervo") == 2 and Game.item_count("broche_cinco_ecos") == 1)
+	W.save_now(SLOT)
+	main.continue_from_slot(SLOT)
+	await frames(20)
+	check("Save depois das provas mantém o progresso", W.map_id == "salao_harmonia" and Revanche.vitorias("cervo") == 2 and Game.has_flag("prova3_ok") and Game.item_count("broche_cinco_ecos") == 1)
